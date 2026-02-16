@@ -1,0 +1,234 @@
+import 'package:flutter/foundation.dart';
+import '../database/database_helper.dart';
+import '../models/sample.dart';
+import '../models/aliquot.dart';
+
+class InventoryProvider extends ChangeNotifier {
+  List<Sample> _samples = [];
+  List<Aliquot> _aliquots = [];
+  List<Aliquot> _selectedAliquots = [];
+  bool _isLoading = false;
+  String _searchQuery = '';
+  String? _filterStatus;
+
+  List<Sample> get samples => _samples;
+  List<Aliquot> get aliquots => _aliquots;
+  List<Aliquot> get selectedAliquots => _selectedAliquots;
+  bool get isLoading => _isLoading;
+  String get searchQuery => _searchQuery;
+  String? get filterStatus => _filterStatus;
+
+  Future<void> loadSamples() async {
+    _isLoading = true;
+    notifyListeners();
+
+    try {
+      final maps = await DatabaseHelper.instance.query(
+        'lims_samples',
+        orderBy: 'created_at DESC',
+      );
+      _samples = maps.map((map) => Sample.fromMap(map)).toList();
+    } catch (e) {
+      debugPrint('Error loading samples: $e');
+    } finally {
+      _isLoading = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> loadAliquots({String? sampleId}) async {
+    _isLoading = true;
+    notifyListeners();
+
+    try {
+      List<Map<String, dynamic>> maps;
+      if (sampleId != null) {
+        // Get sample id first
+        final sampleMaps = await DatabaseHelper.instance.query(
+          'lims_samples',
+          where: 'sample_id = ?',
+          whereArgs: [sampleId],
+        );
+        if (sampleMaps.isNotEmpty) {
+          final sample = Sample.fromMap(sampleMaps.first);
+          maps = await DatabaseHelper.instance.query(
+            'lims_aliquots',
+            where: 'sample_id = ?',
+            whereArgs: [sample.id],
+            orderBy: 'created_at DESC',
+          );
+        } else {
+          maps = [];
+        }
+      } else {
+        maps = await DatabaseHelper.instance.query(
+          'lims_aliquots',
+          orderBy: 'created_at DESC',
+        );
+      }
+      _aliquots = maps.map((map) => Aliquot.fromMap(map)).toList();
+    } catch (e) {
+      debugPrint('Error loading aliquots: $e');
+    } finally {
+      _isLoading = false;
+      notifyListeners();
+    }
+  }
+
+  Future<Sample?> createSample({
+    required String sampleId,
+    required String sampleType,
+    String? patientId,
+    String? collectionDate,
+    String? receivedDate,
+    String? notes,
+  }) async {
+    try {
+      final sample = Sample(
+        sampleId: sampleId,
+        sampleType: sampleType,
+        patientId: patientId,
+        collectionDate: collectionDate,
+        receivedDate: receivedDate,
+        notes: notes,
+        createdAt: DateTime.now(),
+      );
+
+      final id = await DatabaseHelper.instance.insert(
+        'lims_samples',
+        sample.toMap(),
+      );
+
+      await loadSamples();
+      return sample.copyWith(id: id);
+    } catch (e) {
+      debugPrint('Error creating sample: $e');
+      return null;
+    }
+  }
+
+  Future<Aliquot?> createAliquot({
+    required int sampleId,
+    required String aliquotId,
+    double? volume,
+    String? volumeUnit,
+    String? freezer,
+    String? rack,
+    String? box,
+    String? position,
+    String? notes,
+  }) async {
+    try {
+      final aliquot = Aliquot(
+        sampleId: sampleId,
+        aliquotId: aliquotId,
+        volume: volume,
+        volumeUnit: volumeUnit,
+        freezer: freezer,
+        rack: rack,
+        box: box,
+        position: position,
+        notes: notes,
+        createdAt: DateTime.now(),
+      );
+
+      final id = await DatabaseHelper.instance.insert(
+        'lims_aliquots',
+        aliquot.toMap(),
+      );
+
+      await loadAliquots();
+      return aliquot.copyWith(id: id);
+    } catch (e) {
+      debugPrint('Error creating aliquot: $e');
+      return null;
+    }
+  }
+
+  Future<bool> updateAliquot(Aliquot aliquot) async {
+    try {
+      await DatabaseHelper.instance.update(
+        'lims_aliquots',
+        aliquot.copyWith(updatedAt: DateTime.now()).toMap(),
+        where: 'id = ?',
+        whereArgs: [aliquot.id],
+      );
+      await loadAliquots();
+      return true;
+    } catch (e) {
+      debugPrint('Error updating aliquot: $e');
+      return false;
+    }
+  }
+
+  void toggleAliquotSelection(Aliquot aliquot) {
+    if (_selectedAliquots.any((a) => a.id == aliquot.id)) {
+      _selectedAliquots.removeWhere((a) => a.id == aliquot.id);
+    } else {
+      _selectedAliquots.add(aliquot);
+    }
+    notifyListeners();
+  }
+
+  void clearSelection() {
+    _selectedAliquots.clear();
+    notifyListeners();
+  }
+
+  void setSearchQuery(String query) {
+    _searchQuery = query;
+    notifyListeners();
+  }
+
+  void setFilterStatus(String? status) {
+    _filterStatus = status;
+    notifyListeners();
+  }
+
+  List<Aliquot> get filteredAliquots {
+    var filtered = _aliquots;
+
+    if (_searchQuery.isNotEmpty) {
+      filtered = filtered.where((a) {
+        return a.aliquotId.toLowerCase().contains(_searchQuery.toLowerCase()) ||
+            (a.freezer?.toLowerCase().contains(_searchQuery.toLowerCase()) ?? false);
+      }).toList();
+    }
+
+    if (_filterStatus != null && _filterStatus!.isNotEmpty) {
+      filtered = filtered.where((a) => a.status == _filterStatus).toList();
+    }
+
+    return filtered;
+  }
+
+  Future<Sample?> getSampleById(int id) async {
+    try {
+      final maps = await DatabaseHelper.instance.query(
+        'lims_samples',
+        where: 'id = ?',
+        whereArgs: [id],
+      );
+      if (maps.isEmpty) return null;
+      return Sample.fromMap(maps.first);
+    } catch (e) {
+      debugPrint('Error getting sample: $e');
+      return null;
+    }
+  }
+
+  Future<List<Aliquot>> getAliquotsBySampleId(int sampleId) async {
+    try {
+      final maps = await DatabaseHelper.instance.query(
+        'lims_aliquots',
+        where: 'sample_id = ?',
+        whereArgs: [sampleId],
+        orderBy: 'created_at DESC',
+      );
+      return maps.map((map) => Aliquot.fromMap(map)).toList();
+    } catch (e) {
+      debugPrint('Error getting aliquots: $e');
+      return [];
+    }
+  }
+}

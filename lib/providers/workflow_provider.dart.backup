@@ -1,0 +1,325 @@
+import 'package:flutter/foundation.dart';
+import '../database/database_helper.dart';
+import '../models/workflow_template.dart';
+import '../models/workflow_execution.dart';
+import 'dart:convert';
+
+class WorkflowProvider extends ChangeNotifier {
+  List<WorkflowTemplate> _templates = [];
+  List<WorkflowExecution> _executions = [];
+  WorkflowExecution? _currentExecution;
+  bool _isLoading = false;
+
+  List<WorkflowTemplate> get templates => _templates;
+  List<WorkflowExecution> get executions => _executions;
+  WorkflowExecution? get currentExecution => _currentExecution;
+  bool get isLoading => _isLoading;
+
+  Future<void> loadTemplates({bool activeOnly = true}) async {
+    _isLoading = true;
+    notifyListeners();
+
+    try {
+      List<Map<String, dynamic>> maps;
+      if (activeOnly) {
+        maps = await DatabaseHelper.instance.query(
+          'lims_workflow_templates',
+          where: 'active = ?',
+          whereArgs: [1],
+          orderBy: 'name ASC',
+        );
+      } else {
+        maps = await DatabaseHelper.instance.query(
+          'lims_workflow_templates',
+          orderBy: 'name ASC',
+        );
+      }
+
+      _templates = [];
+      for (var map in maps) {
+        final template = WorkflowTemplate.fromMap(map);
+        // Load tasks for this template
+        final taskMaps = await DatabaseHelper.instance.query(
+          'lims_workflow_tasks',
+          where: 'template_id = ?',
+          whereArgs: [template.id],
+          orderBy: 'order_index ASC',
+        );
+        template.tasks.addAll(
+          taskMaps.map((tm) => WorkflowTask.fromMap(tm)).toList(),
+        );
+        _templates.add(template);
+      }
+    } catch (e) {
+      debugPrint('Error loading templates: $e');
+    } finally {
+      _isLoading = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> loadExecutions({int? limit}) async {
+    _isLoading = true;
+    notifyListeners();
+
+    try {
+      final maps = await DatabaseHelper.instance.query(
+        'lims_workflow_executions',
+        orderBy: 'created_at DESC',
+        limit: limit,
+      );
+      _executions = maps.map((map) => WorkflowExecution.fromMap(map)).toList();
+    } catch (e) {
+      debugPrint('Error loading executions: $e');
+    } finally {
+      _isLoading = false;
+      notifyListeners();
+    }
+  }
+
+  Future<WorkflowTemplate?> createTemplate({
+    required String name,
+    required WorkflowType type,
+    String? description,
+    String? userGroup,
+    required List<WorkflowTask> tasks,
+  }) async {
+    try {
+      final template = WorkflowTemplate(
+        name: name,
+        type: type,
+        description: description,
+        userGroup: userGroup,
+        tasks: tasks,
+        createdAt: DateTime.now(),
+      );
+
+      final id = await DatabaseHelper.instance.insert(
+        'lims_workflow_templates',
+        template.toMap(),
+      );
+
+      // Insert tasks
+      for (var task in tasks) {
+        await DatabaseHelper.instance.insert(
+          'lims_workflow_tasks',
+          {
+            'template_id': id,
+            'name': task.name,
+            'type': task.type.name,
+            'order_index': task.order,
+            'required': task.required ? 1 : 0,
+            'config': task.config != null ? jsonEncode(task.config) : null,
+            'description': task.description,
+          },
+        );
+      }
+
+      await loadTemplates(activeOnly: false);
+      return template.copyWith(id: id);
+    } catch (e) {
+      debugPrint('Error creating template: $e');
+      return null;
+    }
+  }
+
+  Future<WorkflowExecution?> startExecution({
+    required int templateId,
+    required List<int> aliquotIds,
+    int? userId,
+    String? userName,
+  }) async {
+    try {
+      final executionId = 'WF-${DateTime.now().millisecondsSinceEpoch}';
+      final execution = WorkflowExecution(
+        templateId: templateId,
+        executionId: executionId,
+        status: WorkflowExecutionStatus.inProgress,
+        userId: userId,
+        userName: userName,
+        aliquotIds: aliquotIds,
+        currentStep: 0,
+        data: {},
+        createdAt: DateTime.now(),
+        startedAt: DateTime.now(),
+      );
+
+      final id = await DatabaseHelper.instance.insert(
+        'lims_workflow_executions',
+        {
+          'template_id': templateId,
+          'execution_id': executionId,
+          'status': execution.status.name,
+          'user_id': userId,
+          'user_name': userName,
+          'aliquot_ids': aliquotIds.join(','),
+          'current_step': 0,
+          'data': jsonEncode(execution.data),
+          'created_at': execution.createdAt.toIso8601String(),
+          'started_at': execution.startedAt?.toIso8601String(),
+        },
+      );
+
+      _currentExecution = execution.copyWith(id: id);
+      await loadExecutions();
+      notifyListeners();
+      return _currentExecution;
+    } catch (e) {
+      debugPrint('Error starting execution: $e');
+      return null;
+    }
+  }
+
+  Future<bool> updateExecutionStep(int executionId, int step, Map<String, dynamic>? stepData) async {
+    try {
+      final execution = _currentExecution;
+      if (execution == null || execution.id != executionId) return false;
+
+      final updatedData = Map<String, dynamic>.from(execution.data ?? {});
+      updatedData['step_$step'] = stepData;
+
+      await DatabaseHelper.instance.update(
+        'lims_workflow_executions',
+        {
+          'current_step': step,
+          'data': jsonEncode(updatedData),
+        },
+        where: 'id = ?',
+        whereArgs: [executionId],
+      );
+
+      _currentExecution = execution.copyWith(
+        currentStep: step,
+        data: updatedData,
+      );
+      notifyListeners();
+      return true;
+    } catch (e) {
+      debugPrint('Error updating execution step: $e');
+      return false;
+    }
+  }
+
+  Future<bool> completeExecution(int executionId, Map<String, dynamic>? results) async {
+    try {
+      await DatabaseHelper.instance.update(
+        'lims_workflow_executions',
+        {
+          'status': WorkflowExecutionStatus.completed.name,
+          'completed_at': DateTime.now().toIso8601String(),
+          'results': results != null ? jsonEncode(results) : null,
+        },
+        where: 'id = ?',
+        whereArgs: [executionId],
+      );
+
+      _currentExecution = null;
+      await loadExecutions();
+      notifyListeners();
+      return true;
+    } catch (e) {
+      debugPrint('Error completing execution: $e');
+      return false;
+    }
+  }
+
+  Future<bool> cancelExecution(int executionId) async {
+    try {
+      await DatabaseHelper.instance.update(
+        'lims_workflow_executions',
+        {
+          'status': WorkflowExecutionStatus.cancelled.name,
+        },
+        where: 'id = ?',
+        whereArgs: [executionId],
+      );
+
+      _currentExecution = null;
+      await loadExecutions();
+      notifyListeners();
+      return true;
+    } catch (e) {
+      debugPrint('Error cancelling execution: $e');
+      return false;
+    }
+  }
+
+  void setCurrentExecution(WorkflowExecution? execution) {
+    _currentExecution = execution;
+    notifyListeners();
+  }
+
+  WorkflowTemplate? getTemplateById(int id) {
+    try {
+      return _templates.firstWhere((t) => t.id == id);
+    } catch (e) {
+      return null;
+    }
+  }
+
+  List<WorkflowTemplate> getTemplatesByType(WorkflowType type) {
+    return _templates.where((t) => t.type == type && t.active).toList();
+  }
+}
+
+extension WorkflowTemplateExtension on WorkflowTemplate {
+  WorkflowTemplate copyWith({
+    int? id,
+    String? name,
+    WorkflowType? type,
+    String? description,
+    List<WorkflowTask>? tasks,
+    String? userGroup,
+    bool? active,
+    DateTime? createdAt,
+    DateTime? updatedAt,
+  }) {
+    return WorkflowTemplate(
+      id: id ?? this.id,
+      name: name ?? this.name,
+      type: type ?? this.type,
+      description: description ?? this.description,
+      tasks: tasks ?? this.tasks,
+      userGroup: userGroup ?? this.userGroup,
+      active: active ?? this.active,
+      createdAt: createdAt ?? this.createdAt,
+      updatedAt: updatedAt ?? this.updatedAt,
+    );
+  }
+}
+
+extension WorkflowExecutionExtension on WorkflowExecution {
+  WorkflowExecution copyWith({
+    int? id,
+    int? templateId,
+    String? executionId,
+    WorkflowExecutionStatus? status,
+    int? userId,
+    String? userName,
+    List<int>? aliquotIds,
+    int? currentStep,
+    Map<String, dynamic>? data,
+    Map<String, dynamic>? results,
+    DateTime? createdAt,
+    DateTime? startedAt,
+    DateTime? completedAt,
+    String? errorMessage,
+  }) {
+    return WorkflowExecution(
+      id: id ?? this.id,
+      templateId: templateId ?? this.templateId,
+      executionId: executionId ?? this.executionId,
+      status: status ?? this.status,
+      userId: userId ?? this.userId,
+      userName: userName ?? this.userName,
+      aliquotIds: aliquotIds ?? this.aliquotIds,
+      currentStep: currentStep ?? this.currentStep,
+      data: data ?? this.data,
+      results: results ?? this.results,
+      createdAt: createdAt ?? this.createdAt,
+      startedAt: startedAt ?? this.startedAt,
+      completedAt: completedAt ?? this.completedAt,
+      errorMessage: errorMessage ?? this.errorMessage,
+    );
+  }
+}
